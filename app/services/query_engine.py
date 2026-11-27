@@ -1,21 +1,22 @@
 import requests
 from flashrank import Ranker, RerankRequest
 from app.core.config import settings
-from app.services.vector_store import vector_store
+from app.services.vector_store import search_by_document
 
 # Initialize FlashRank (Lightweight cross-encoder that runs easily on CPU)
 ranker = Ranker()
 
-def query_rag_system(user_query: str) -> str:
+def query_rag_system(user_query: str, doc_id: str = None) -> str:
     """
-    1. Vector Search MongoDB
+    1. Vector Search MongoDB (scoped to a specific document if doc_id provided)
     2. FlashRank Re-rank
-    3. Generate response via Groq Llama 3
+    3. Generate response via Groq LLM
     """
     # Step 1: Fetch top 10 raw documents from MongoDB using local embeddings
-    docs = vector_store.similarity_search(query=user_query, k=10)
+    # Now scoped to only the active document's chunks
+    docs = search_by_document(user_query=user_query, doc_id=doc_id, k=10)
     
-    print(f"\n--- DIAGNOSTIC: RAW DB RESULTS = {len(docs)} ---\n")
+    print(f"\n--- DIAGNOSTIC: RAW DB RESULTS = {len(docs)} (doc_id={doc_id}) ---\n")
     
     if not docs:
         return "No relevant context found in the document database."
