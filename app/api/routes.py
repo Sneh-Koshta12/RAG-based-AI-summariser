@@ -7,54 +7,75 @@ from app.services.query_engine import query_rag_system
 
 router = APIRouter()
 
+
 @router.post("/ingest/")
 def ingest_document(file: UploadFile = File(...)):
+    """
+    Ingests a PDF document:
+    1. Parse PDF → Markdown (LlamaParse or PyMuPDF fallback)
+    2. Smart chunk by headers + size with overlap
+    3. Extract keywords per chunk for hybrid search
+    4. Generate embeddings and store in MongoDB Atlas
+    """
     if not file.filename.lower().endswith('.pdf'):
         raise HTTPException(status_code=400, detail="Only PDF files are supported.")
-    
+
     try:
         with tempfile.NamedTemporaryFile(delete=False, suffix=".pdf") as tmp_file:
             tmp_file.write(file.file.read())
             tmp_path = tmp_file.name
-            
-        # 1. Phase 1: Extract structured Markdown
+
+        # Phase 1: Extract structured Markdown
         parsed_markdown = parse_pdf_document(tmp_path)
-        
-        # 2. Phase 2: Chunk, Embed, and Store in Database (now returns doc_id)
+
+        # Phase 2: Smart Chunk, Embed, and Store
         result = chunk_and_store_markdown(parsed_markdown, file.filename)
-        
+
         return {
             "filename": file.filename,
             "doc_id": result["doc_id"],
             "status": "success",
-            "message": f"Document processed and split into {result['chunk_count']} vectorized chunks.",
+            "message": f"Document processed into {result['chunk_count']} smart chunks with keyword indexing.",
             "extracted_preview": parsed_markdown[:500] + "..."
         }
-        
+
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
-        
+
     finally:
         if 'tmp_path' in locals() and os.path.exists(tmp_path):
             os.remove(tmp_path)
+
 
 @router.get("/query/")
 def query_document(
     question: str,
     doc_id: str = Query(default=None, description="Document ID to scope the search to")
 ):
+    """
+    Full RAG pipeline:
+    1. Query Rewriting (LLM fixes vague questions)
+    2. Hybrid Search (Vector + Keyword)
+    3. Cross-Encoder Reranking (FlashRank)
+    4. Strict LLM Generation with source citations
+    """
     if not question.strip():
         raise HTTPException(status_code=400, detail="Question cannot be empty.")
-    
+
     try:
-        answer = query_rag_system(question, doc_id=doc_id)
+        result = query_rag_system(question, doc_id=doc_id)
         return {
-            "question": question, 
+            "question": question,
             "doc_id": doc_id,
-            "answer": answer
+            "rewritten_query": result["rewritten_query"],
+            "answer": result["answer"],
+            "sources": result["sources"],
+            "chunks_found": result["chunks_found"],
+            "chunks_used": result["chunks_used"]
         }
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
+
 
 @router.get("/documents/")
 def get_documents():
@@ -64,6 +85,7 @@ def get_documents():
         return {"documents": docs, "total": len(docs)}
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
+
 
 @router.delete("/documents/{doc_id}")
 def remove_document(doc_id: str):
