@@ -181,17 +181,27 @@ def hybrid_search(user_query: str, doc_id: str = None, k: int = 20) -> list[Docu
         query_keywords = _extract_keywords(user_query, top_n=10)
         
         if query_keywords:
-            # Build MongoDB text search query
-            keyword_filter = {"doc_id": doc_id} if doc_id else {}
-            
-            # Search chunks whose keywords array overlaps with query keywords
-            keyword_filter["keywords"] = {"$in": query_keywords}
-            
-            keyword_results = list(collection.find(
-                keyword_filter,
-                {"text": 1, "source_file": 1, "section": 1, "chunk_index": 1, 
-                 "doc_id": 1, "keywords": 1, "_id": 0}
-            ).limit(k))
+            # Build MongoDB aggregation to rank chunks by how many keywords match
+            match_stage = {"keywords": {"$in": query_keywords}}
+            if doc_id:
+                match_stage["doc_id"] = doc_id
+
+            keyword_pipeline = [
+                {"$match": match_stage},
+                {"$addFields": {
+                    "keyword_hits": {
+                        "$size": {"$setIntersection": ["$keywords", query_keywords]}
+                    }
+                }},
+                {"$sort": {"keyword_hits": -1}},
+                {"$limit": k},
+                {"$project": {
+                    "text": 1, "source_file": 1, "section": 1,
+                    "chunk_index": 1, "doc_id": 1, "keywords": 1, "_id": 0
+                }}
+            ]
+
+            keyword_results = list(collection.aggregate(keyword_pipeline))
             
             for result in keyword_results:
                 text = result.get("text", "")
@@ -218,6 +228,75 @@ def hybrid_search(user_query: str, doc_id: str = None, k: int = 20) -> list[Docu
           f"(vector + keyword) for doc_id={doc_id}")
     
     return results
+
+
+# ============================================================
+# Document Overview / Opening Chunks (For Title, Name, Summary)
+# ============================================================
+def get_document_overview_chunks(doc_id: str) -> list[Document]:
+    """
+    Fetches opening chunks (cover page / title / early pages) and
+    Abstract / Introduction / Overview section chunks for a document.
+    Prevents FlashRank from dropping title/abstract chunks on broad queries
+    like 'what is the project name?' or 'give me an overview'.
+    """
+    if not doc_id:
+        return []
+
+    projection = {
+        "text": 1, "source_file": 1, "section": 1,
+        "chunk_index": 1, "doc_id": 1, "_id": 0
+    }
+    docs = []
+    seen_texts = set()
+
+    def _add_results(cursor, method_label: str):
+        for result in cursor:
+            text = result.get("text", "")
+            if not text:
+                continue
+            section = result.get("section", "")
+            if "table of contents" in section.lower():
+                continue
+            text_hash = hash(text.strip())
+            if text_hash not in seen_texts:
+                seen_texts.add(text_hash)
+                docs.append(Document(
+                    page_content=text,
+                    metadata={
+                        "source_file": result.get("source_file", ""),
+                        "section": section,
+                        "chunk_index": result.get("chunk_index", 0),
+                        "doc_id": result.get("doc_id", ""),
+                        "search_method": method_label
+                    }
+                ))
+
+    try:
+        # 1. Opening chunks (Cover page, Title, Page 1-2)
+        opening = collection.find(
+            {"doc_id": doc_id, "chunk_index": {"$lte": 3}},
+            projection
+        ).sort("chunk_index", 1)
+        _add_results(opening, "opening")
+
+        # 2. Abstract / Overview / Summary / Introduction sections
+        section_matches = collection.find(
+            {
+                "doc_id": doc_id,
+                "section": {
+                    "$regex": r"(abstract|overview|summary|introduction|objective|purpose)",
+                    "$options": "i"
+                }
+            },
+            projection
+        ).sort("chunk_index", 1).limit(4)
+        _add_results(section_matches, "section_match")
+    except Exception as e:
+        print(f"[OVERVIEW FETCH] Error: {e}")
+
+    print(f"[OVERVIEW FETCH] Retrieved {len(docs)} opening/overview chunks for doc_id={doc_id}")
+    return docs
 
 
 # ============================================================
